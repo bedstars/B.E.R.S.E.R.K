@@ -1,117 +1,227 @@
 package dev.berserk;
 
-import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.screens.Screen;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
 
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
- * Current-screen access that works on every supported Minecraft version.
+ * Profiles: every profile is its own set of macros plus the slot layout (macro names per slot,
+ * RND ticks, randomize switch, selected slot). Record new macros in a fresh profile and the old
+ * ones stay untouched; load any profile later from the PROFILES tab.
  *
- *   26.1.x : Minecraft#screen (field) and Minecraft#setScreen(Screen)
- *   26.2+  : both moved onto the new Gui class: Minecraft#gui.screen() / Minecraft#gui.setScreen(Screen)
- *
- * It is resolved once through reflection, so the same source compiles and runs on both.
+ * Layout in config/berserk:
+ *   macros/                          macros of the "default" profile (the old, pre-profile folder)
+ *   profiles/default/profile.json    slot layout of "default"
+ *   profiles/NAME/profile.json       slot layout of NAME
+ *   profiles/NAME/macros/*.json      macros of NAME
  */
-public final class Scr {
-    private Scr() {}
+public final class ProfileStore {
+    public static final String DEFAULT = "default";
+    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
-    private static boolean looked, warned;
-    private static Field screenField;   // Minecraft#screen            (26.1.x)
-    private static Method setOld;       // Minecraft#setScreen(Screen) (26.1.x)
-    private static Method setAndShow;   // Minecraft#setScreenAndShow  (fallback)
-    private static Field guiField;      // Minecraft#gui               (26.2+)
-    private static Method guiScreen;    // Gui#screen()
-    private static Method guiSet;       // Gui#setScreen(Screen)
+    private ProfileStore() {}
 
-    private static void look() {
-        if (looked) return;
-        looked = true;
-        screenField = field(Minecraft.class, "screen");
-        setOld = oneArg(Minecraft.class, "setScreen");
-        setAndShow = oneArg(Minecraft.class, "setScreenAndShow");
-        guiField = field(Minecraft.class, "gui");
-        if (guiField != null) {
-            Class<?> gc = guiField.getType();
-            guiScreen = noArg(gc, "screen");
-            guiSet = oneArg(gc, "setScreen");
+    /** The per-profile state that is saved next to the macros. */
+    public static final class Snap {
+        public String[] slots = new String[Config.SLOTS];
+        public boolean[] randSel = new boolean[Config.SLOTS];
+        public boolean randomize = false;
+        public int activeSlot = 0;
+
+        public Snap() {
+            for (int i = 0; i < Config.SLOTS; i++) slots[i] = "";
+        }
+
+        void fix() {
+            String[] s = new String[Config.SLOTS];
+            boolean[] r = new boolean[Config.SLOTS];
+            for (int i = 0; i < Config.SLOTS; i++) {
+                s[i] = (slots != null && i < slots.length && slots[i] != null) ? slots[i] : "";
+                r[i] = randSel != null && i < randSel.length && randSel[i];
+            }
+            slots = s;
+            randSel = r;
+            activeSlot = Math.max(0, Math.min(Config.SLOTS - 1, activeSlot));
+        }
+
+        /** Names of the macros in this profile, in slot order. */
+        public List<String> macroNames() {
+            List<String> out = new ArrayList<>();
+            for (String n : slots) if (n != null && !n.isEmpty()) out.add(n);
+            return out;
         }
     }
 
-    private static boolean useGui() {
-        return guiField != null && guiScreen != null && guiSet != null;
+    // ------------------------------------------------------------------ paths
+
+    private static Path root() {
+        return Config.dir().resolve("profiles");
     }
 
-    public static Screen get(Minecraft mc) {
+    private static Path pdir(String name) {
+        return root().resolve(name);
+    }
+
+    /** Folder that holds the macro files of a profile. */
+    public static Path macroDir(String profile) {
+        if (profile == null || profile.isEmpty() || profile.equals(DEFAULT)) return Config.dir().resolve("macros");
+        return pdir(profile).resolve("macros");
+    }
+
+    public static String current() {
+        String p = Config.I.profile;
+        return (p == null || p.isEmpty()) ? DEFAULT : p;
+    }
+
+    public static String clean(String n) {
+        n = n == null ? "" : n.replaceAll("[^A-Za-z0-9 _.\\-]", "_").trim();
+        while (n.startsWith(".")) n = n.substring(1);
+        return n.isEmpty() ? "" : n;
+    }
+
+    // ------------------------------------------------------------------ listing
+
+    public static List<String> list() {
+        List<String> out = new ArrayList<>();
+        out.add(DEFAULT);
         try {
-            look();
-            if (useGui()) {
-                Object gui = guiField.get(mc);
-                return gui == null ? null : (Screen) guiScreen.invoke(gui);
-            }
-            if (screenField != null) return (Screen) screenField.get(mc);
-        } catch (Throwable t) {
-            warn(t);
-        }
-        return null;
-    }
-
-    public static void set(Minecraft mc, Screen s) {
-        try {
-            look();
-            if (useGui()) {
-                Object gui = guiField.get(mc);
-                if (gui != null) guiSet.invoke(gui, s);
-            } else if (setOld != null) {
-                setOld.invoke(mc, s);
-            } else if (setAndShow != null) {
-                setAndShow.invoke(mc, s);
-            }
-        } catch (Throwable t) {
-            warn(t);
-        }
-    }
-
-    private static void warn(Throwable t) {
-        if (warned) return;
-        warned = true;
-        Berserk.LOG.warn("Could not access the current screen", t);
-    }
-
-    private static Field field(Class<?> c, String name) {
-        for (; c != null; c = c.getSuperclass()) {
-            try {
-                Field f = c.getDeclaredField(name);
-                f.setAccessible(true);
-                return f;
-            } catch (Throwable ignored) {
-            }
-        }
-        return null;
-    }
-
-    private static Method oneArg(Class<?> c, String name) {
-        for (Class<?> k = c; k != null; k = k.getSuperclass()) {
-            for (Method m : k.getDeclaredMethods()) {
-                if (m.getName().equals(name) && m.getParameterCount() == 1 && m.getParameterTypes()[0].isAssignableFrom(Screen.class)) {
-                    m.setAccessible(true);
-                    return m;
+            Path r = root();
+            if (Files.isDirectory(r)) {
+                try (Stream<Path> s = Files.list(r)) {
+                    out.addAll(s.filter(Files::isDirectory)
+                            .map(p -> p.getFileName().toString())
+                            .filter(n -> !n.equals(DEFAULT))
+                            .sorted(String.CASE_INSENSITIVE_ORDER)
+                            .collect(Collectors.toList()));
                 }
             }
+        } catch (Throwable ignored) {
         }
-        return null;
+        return out;
     }
 
-    private static Method noArg(Class<?> c, String name) {
-        for (Class<?> k = c; k != null; k = k.getSuperclass()) {
-            for (Method m : k.getDeclaredMethods()) {
-                if (m.getName().equals(name) && m.getParameterCount() == 0 && Screen.class.isAssignableFrom(m.getReturnType())) {
-                    m.setAccessible(true);
-                    return m;
+    public static boolean exists(String name) {
+        for (String n : list()) if (n.equalsIgnoreCase(name)) return true;
+        return false;
+    }
+
+    // ------------------------------------------------------------------ state
+
+    private static Snap fromConfig() {
+        Snap s = new Snap();
+        s.slots = Config.I.slots.clone();
+        s.randSel = Config.I.randSel.clone();
+        s.randomize = Config.I.randomize;
+        s.activeSlot = Config.I.activeSlot;
+        s.fix();
+        return s;
+    }
+
+    private static void apply(Snap s) {
+        s.fix();
+        Config.I.slots = s.slots.clone();
+        Config.I.randSel = s.randSel.clone();
+        Config.I.randomize = s.randomize;
+        Config.I.activeSlot = s.activeSlot;
+    }
+
+    /** Writes the live slot layout into the current profile's file. Called from Config.save(). */
+    public static void snapshot() {
+        try {
+            Path d = pdir(current());
+            Files.createDirectories(d);
+            Files.writeString(d.resolve("profile.json"), GSON.toJson(fromConfig()));
+        } catch (Throwable t) {
+            Berserk.LOG.warn("Could not save profile", t);
+        }
+    }
+
+    /** Slot layout of any profile (the live one for the active profile). */
+    public static Snap peek(String name) {
+        if (name.equals(current())) return fromConfig();
+        try {
+            Path p = pdir(name).resolve("profile.json");
+            if (Files.exists(p)) {
+                Snap s = GSON.fromJson(Files.readString(p), Snap.class);
+                if (s != null) {
+                    s.fix();
+                    return s;
                 }
             }
+        } catch (Throwable ignored) {
         }
-        return null;
+        Snap s = new Snap();
+        // a profile folder with macros but no layout file: fill the slots from its macro files
+        try {
+            Path md = macroDir(name);
+            if (Files.isDirectory(md)) {
+                try (Stream<Path> st = Files.list(md)) {
+                    List<String> names = st.map(x -> x.getFileName().toString())
+                            .filter(n -> n.endsWith(".json"))
+                            .map(n -> n.substring(0, n.length() - 5))
+                            .sorted().collect(Collectors.toList());
+                    for (int i = 0; i < Config.SLOTS && i < names.size(); i++) s.slots[i] = names.get(i);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return s;
+    }
+
+    // ------------------------------------------------------------------ actions
+
+    /** Makes an empty profile. Returns its (cleaned) name, or null if the name is empty or taken. */
+    public static String create(String raw) {
+        String name = clean(raw);
+        if (name.isEmpty() || exists(name)) return null;
+        try {
+            Files.createDirectories(macroDir(name));
+            Files.writeString(pdir(name).resolve("profile.json"), GSON.toJson(new Snap()));
+            return name;
+        } catch (Throwable t) {
+            Berserk.LOG.warn("Could not create profile", t);
+            return null;
+        }
+    }
+
+    /** Saves the current profile and loads another one. Only while no macro is recording / playing. */
+    public static boolean switchTo(String name) {
+        if (Engine.mode != Engine.Mode.IDLE || !exists(name)) return false;
+        if (name.equals(current())) return true;
+        snapshot();
+        Snap s = peek(name);
+        Config.I.profile = name;
+        apply(s);
+        Engine.macro = null;
+        Config.save();
+        return true;
+    }
+
+    /** Deletes a profile and all its macros. The default and the loaded profile cannot be deleted. */
+    public static boolean delete(String name) {
+        if (name.equals(DEFAULT) || name.equals(current())) return false;
+        try {
+            Path d = pdir(name);
+            if (!Files.exists(d)) return false;
+            try (Stream<Path> s = Files.walk(d)) {
+                for (Path p : s.sorted(Comparator.reverseOrder()).collect(Collectors.toList())) {
+                    try {
+                        Files.deleteIfExists(p);
+                    } catch (IOException ignored) {
+                    }
+                }
+            }
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
     }
 }

@@ -1,66 +1,124 @@
-package dev.berserk;
+package dev.berserk.path;
 
-import net.minecraft.client.Minecraft;
-import net.minecraft.network.chat.Component;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
 
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
- * Message helpers that go through reflection with fallbacks, so a renamed vanilla method
- * on a newer Minecraft version degrades gracefully instead of crashing.
+ * A drawn route. Points are ABSOLUTE world coordinates (x, z).
+ * The first point is the START, the last is the END. If {@code closed} is set the END is
+ * connected back to the START, so start and end are the same point.
  */
-final class Msg {
-    private Msg() {}
+public final class Route {
+    /** The grid reaches this many blocks in every direction from the origin (1000 x 1000 in total). */
+    public static final double HALF = 500.0;
 
-    static final String S = "\u00a7";
+    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+    public static Route cur = new Route();
 
-    static void overlay(Minecraft mc, String text) {
-        Component c = Component.literal(text);
-        Object gui = field(mc, "gui");
-        if (gui != null && call(gui, "setOverlayMessage", c, Boolean.FALSE)) return;
-        if (mc.player != null) call(mc.player, "displayClientMessage", c, Boolean.TRUE);
-    }
+    public int version = 1;
+    public boolean hasOrigin;
+    public double originX, originZ;
+    public boolean closed;
+    public boolean sprint = true;
+    public boolean loop = true;
+    public List<Pt> pts = new ArrayList<>();
 
-    static void chat(Minecraft mc, String text) {
-        if (mc.player == null) return;
-        Component c = Component.literal(text);
-        if (call(mc.player, "sendSystemMessage", c)) return;
-        call(mc.player, "displayClientMessage", c, Boolean.FALSE);
-    }
+    public static final class Pt {
+        public double x, z;
+        public String cmd = "";
+        /** Camera to ease to once this point is reached. null = leave that axis alone. */
+        public Double yaw, pitch;
+        /** Macro slot (1..5) that starts running alongside the walk once this point is reached. 0 = none. */
+        public int macro;
 
-    /** "/cmd" is sent as a command, anything else as a chat line. */
-    static void send(Minecraft mc, String text) {
-        if (mc.player == null || text == null) return;
-        text = text.trim();
-        if (text.isEmpty()) return;
-        Object conn = field(mc.player, "connection");
-        if (conn == null) return;
-        if (text.startsWith("/")) call(conn, "sendCommand", text.substring(1));
-        else call(conn, "sendChat", text);
-    }
+        public Pt() {}
 
-    static Object field(Object o, String name) {
-        for (Class<?> c = o.getClass(); c != null; c = c.getSuperclass()) {
-            try {
-                Field f = c.getDeclaredField(name);
-                f.setAccessible(true);
-                return f.get(o);
-            } catch (Throwable ignored) {
-            }
+        public Pt(double x, double z) {
+            this.x = x;
+            this.z = z;
         }
-        return null;
     }
 
-    static boolean call(Object target, String name, Object... args) {
-        for (Method m : target.getClass().getMethods()) {
-            if (!m.getName().equals(name) || m.getParameterCount() != args.length) continue;
-            try {
-                m.invoke(target, args);
-                return true;
-            } catch (Throwable ignored) {
-            }
+    /** Wraps an angle into [-180, 180). */
+    public static double wrapYaw(double a) {
+        a %= 360.0;
+        if (a >= 180.0) a -= 360.0;
+        if (a < -180.0) a += 360.0;
+        return a;
+    }
+
+    public int n() {
+        return pts.size();
+    }
+
+    /** Number of segments (a closed route has one more: END -> START). */
+    public int segs() {
+        int n = pts.size();
+        if (n < 2) return 0;
+        return closed ? n : n - 1;
+    }
+
+    public Pt a(int seg) {
+        return pts.get(seg);
+    }
+
+    public Pt b(int seg) {
+        return pts.get((seg + 1) % pts.size());
+    }
+
+    public String role(int i) {
+        int n = pts.size();
+        if (closed && i == 0) return "START / END";
+        if (i == 0) return "START";
+        if (i == n - 1 && !closed) return "END";
+        return "POINT";
+    }
+
+    public double length() {
+        double s = 0;
+        for (int i = 0; i < segs(); i++) s += Math.hypot(b(i).x - a(i).x, b(i).z - a(i).z);
+        return s;
+    }
+
+    public double clampX(double x) {
+        return Math.max(originX - HALF, Math.min(originX + HALF, x));
+    }
+
+    public double clampZ(double z) {
+        return Math.max(originZ - HALF, Math.min(originZ + HALF, z));
+    }
+
+    // ------------------------------------------------------------------ storage
+
+    private static Path file(int slot) {
+        return Cfg.dir().resolve("route_" + slot + ".json");
+    }
+
+    public static void load(int slot) {
+        Route r = null;
+        try {
+            Path p = file(slot);
+            if (Files.exists(p)) r = GSON.fromJson(Files.readString(p), Route.class);
+        } catch (Throwable t) {
+            PathMod.LOG.warn("Could not read route slot " + slot, t);
         }
-        return false;
+        if (r == null) r = new Route();
+        if (r.pts == null) r.pts = new ArrayList<>();
+        for (Pt p : r.pts) if (p.cmd == null) p.cmd = "";
+        if (r.pts.size() < 3) r.closed = false;
+        cur = r;
+    }
+
+    public static void save() {
+        try {
+            Files.writeString(file(Cfg.I.slot), GSON.toJson(cur));
+        } catch (Throwable t) {
+            PathMod.LOG.warn("Could not save route", t);
+        }
     }
 }
