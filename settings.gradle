@@ -6,9 +6,3 @@ pluginManagement {
 	}
 }
 rootProject.name = 'berserk'
-            return true;
-        } catch (Throwable t) {
-            return false;
-        }
-    }
-}
